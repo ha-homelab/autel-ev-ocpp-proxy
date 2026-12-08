@@ -297,6 +297,56 @@ async def overflow_test():
     print("OVERFLOW TEST OK")
 
 
+async def flush_failure_test():
+    """A flush that fails part-way must count the frames it could not send."""
+    cfg = build_config()
+    s = sp.Splitter(cfg)
+    s.shadow = None
+    frame = json.dumps(
+        [2, "m-1", "MeterValues", {"connectorId": 1, "transactionId": 1, "meterValue": []}]
+    )
+    for index in range(5):
+        await s.mirror_to_shadow(frame, "m-%d" % index)
+    assert len(s.shadow_buffer) == 5, len(s.shadow_buffer)
+    assert s.stats["shadow_dropped"] == 0, s.stats
+
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    class FailingShadow:
+        closed = False
+
+        def __init__(self, fail_at):
+            self.sent = []
+            self.fail_at = fail_at
+
+        async def send(self, raw):
+            if len(self.sent) == self.fail_at:
+                raise ConnectionResetError("shadow went away mid-flush")
+            self.sent.append(raw)
+
+    handler = Capture()
+    sp.LOG.addHandler(handler)
+    try:
+        s.shadow = FailingShadow(fail_at=2)
+        await s.flush_shadow()
+    finally:
+        sp.LOG.removeHandler(handler)
+
+    assert len(s.shadow.sent) == 2, len(s.shadow.sent)
+    assert s.shadow_buffer == [], "the flush owns the frames it took"
+    assert s.stats["cp_shadow"] == 2, s.stats
+    assert s.stats["shadow_dropped"] == 3, s.stats
+    state = sp.session_state(s)
+    assert state["shadowDropped"] == 3, state
+    assert state["shadowBuffered"] == 0, state
+    assert any("3 buffered frames dropped" in line for line in records), records
+    print("FLUSH FAILURE TEST OK")
+
+
 def policy_test():
     """Direct unit test of the arbitration rules."""
     p = sp.Policy("idle-only", allow_remote=False, cooldown=60)
@@ -422,5 +472,6 @@ if __name__ == "__main__":
     policy_test()
     asyncio.run(snapshot_test())
     asyncio.run(overflow_test())
+    asyncio.run(flush_failure_test())
     asyncio.run(config_test())
     print("SELFTEST OK")
