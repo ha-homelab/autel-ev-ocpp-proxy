@@ -1,0 +1,5 @@
+{
+  "mode": "idle-only",
+  "allow_remote": false,
+  "cooldown_seconds": 60
+}

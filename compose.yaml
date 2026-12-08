@@ -1,0 +1,21 @@
+# Copy .env.example to .env, fill in the upstream CSMS and the shadow CPID,
+# then: docker compose up -d --build
+services:
+  ocpp-proxy:
+    build: .
+    image: ocpp-proxy:local
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8080:8080"
+    volumes:
+      # Optional: hot-reloadable command arbitration policy.
+      - ./config/policy.example.json:/etc/ocpp-proxy/policy.json:ro
+    environment:
+      OCPP_POLICY_FILE: /etc/ocpp-proxy/policy.json
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

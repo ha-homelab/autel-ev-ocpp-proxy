@@ -1,0 +1,38 @@
+[Unit]
+Description=OCPP 1.6 proxy (charge point fan-out to two CSMS)
+Documentation=https://github.com/ha-homelab/autel-ev-ocpp-proxy
+Wants=network-online.target
+After=network-online.target
+Requires=ocpp-proxy.socket
+
+[Service]
+Type=simple
+User=ocppproxy
+Group=ocppproxy
+# OCPP_* settings live here; the file must not be world readable if your
+# upstream URL ever carries a token.
+EnvironmentFile=/etc/ocpp-proxy/ocpp-proxy.env
+Environment=OCPP_POLICY_FILE=/etc/ocpp-proxy/policy.json
+ExecStart=/opt/ocpp-proxy/.venv/bin/python /opt/ocpp-proxy/ocpp_proxy.py
+Restart=always
+RestartSec=0.3
+# The proxy closes its sessions within about two seconds; a longer grace
+# period only delays a restart.
+TimeoutStopSec=5
+SyslogIdentifier=ocpp-proxy
+StandardOutput=journal
+StandardError=journal
+
+# Hardening. The proxy needs no privileges beyond a listening socket and
+# outbound TCP.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ocpp-proxy-config
+  namespace: ocpp-proxy
+data:
+  # Values here are not secret. Point OCPP_UPSTREAM_URL at your CSMS and
+  # OCPP_SHADOW_URL at Home Assistant; leave the shadow empty for a plain relay.
+  OCPP_BIND: "0.0.0.0"
+  OCPP_PORT: "8080"
+  OCPP_UPSTREAM_URL: "wss://csms.example.com/ocpp"
+  OCPP_SHADOW_URL: "ws://home-assistant.homeassistant.svc.cluster.local:9000"
+  OCPP_SHADOW_CPID: ""
+  OCPP_POLICY: "idle-only"
+  OCPP_COOLDOWN: "60"
+  OCPP_DEBUG: "false"
+  OCPP_HEALTH_PATH: "/healthz"
+  policy.json: |
+    {
+      "mode": "idle-only",
+      "allow_remote": false,
+      "cooldown_seconds": 60
+    }

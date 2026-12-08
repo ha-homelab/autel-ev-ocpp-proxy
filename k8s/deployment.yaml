@@ -1,0 +1,82 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ocpp-proxy
+  namespace: ocpp-proxy
+  labels:
+    app: ocpp-proxy
+spec:
+  replicas: 1
+  # One charge point, one proxy: never run two replicas against the same CSMS
+  # session, and never roll two pods at once.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ocpp-proxy
+  template:
+    metadata:
+      labels:
+        app: ocpp-proxy
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ocpp-proxy
+          image: ghcr.io/ha-homelab/autel-ev-ocpp-proxy:1.0.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: ocpp-proxy-config
+          env:
+            - name: OCPP_POLICY_FILE
+              value: /etc/ocpp-proxy/policy.json
+          ports:
+            - name: ocpp
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: ocpp
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: ocpp
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 5
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: policy
+              mountPath: /etc/ocpp-proxy
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: policy
+          configMap:
+            name: ocpp-proxy-config
+            items:
+              - key: policy.json
+                path: policy.json
+        - name: tmp
+          emptyDir: {}

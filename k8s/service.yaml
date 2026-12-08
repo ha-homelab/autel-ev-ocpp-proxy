@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ocpp-proxy
+  namespace: ocpp-proxy
+  labels:
+    app: ocpp-proxy
+spec:
+  # ClusterIP is enough when a Tunnel/Ingress in front of it terminates the
+  # charge point connection. Use NodePort or LoadBalancer when the charge point
+  # connects to this address directly.
+  type: ClusterIP
+  selector:
+    app: ocpp-proxy
+  ports:
+    - name: ocpp
+      port: 8080
+      targetPort: ocpp
+      protocol: TCP

@@ -1,0 +1,12 @@
+[Unit]
+Description=OCPP proxy listening socket
+
+[Socket]
+# Use port 80 here (and OCPP_PORT=80) when the proxy replaces the CSMS address
+# the charge point is configured with.
+ListenStream=0.0.0.0:8080
+NoDelay=true
+Backlog=128
+
+[Install]
+WantedBy=sockets.target
