@@ -16,6 +16,13 @@
   longer drops the Service endpoint before the new pod listens.
 - The deployment docs present the published image as the default and mark the
   source-mounting fallback as a slow start that needs readiness.
+- Add `k8s/image-follow.yaml`: a CronJob that reads the commit behind the last
+  successful `publish.yml` run on `main` and patches the Deployment's
+  `sha-<commit>` tag, so a merge no longer needs a hand edit while the pod still
+  runs a commit rather than a moving alias.
+- Document both in `docs/operations.md`, including the measured cost of any
+  restart or image bump: about 60 seconds without `MeterValues`, because the
+  charge point redials on its own timer after a clean close.
 
 ## 1.0.0
 

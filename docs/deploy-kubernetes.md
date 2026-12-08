@@ -118,7 +118,13 @@ kubectl -n ocpp-proxy logs deploy/ocpp-proxy -f
 The pod terminates in about two seconds: the proxy closes the charge point and
 CSMS sessions with code `1001`, then exits. The charge point reconnects on its
 own schedule to whichever ready pod the Service points at; with the rolling
-update in the manifest the new pod is already listening by then.
+update in the manifest the new pod is already listening by then, so the redial
+succeeds on the first attempt.
+
+Or let the `image-follow` CronJob do the bump for you after every merge to
+`main` - it patches the tag to the commit behind the last successful publish -
+and budget the same ~60 s of `MeterValues` per rollout. Both are described in
+[operations.md](operations.md).
 
 Rollback:
 
