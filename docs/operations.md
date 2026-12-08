@@ -51,6 +51,76 @@ kubectl -n ocpp-proxy rollout restart deploy/ocpp-proxy
 The proxy exits within about two seconds and closes both CSMS sessions with
 code `1001`, so clients see an intentional close rather than a timeout.
 
+### What a restart costs
+
+Any restart - a manual one or a rolling image update - costs **about 60 seconds
+without `MeterValues`**. Measured on a MaxiCharger AC behind a rolling update:
+the old pod closed both sessions at `05:39:49`, the replacement had been
+listening since `05:39:44`, and the charge point redialled at `05:40:49` - 60.0
+seconds after the close, with no request failing in between.
+
+The silence comes from the charge point, not from the route. The proxy closes
+cleanly with `1001` in well under a second, and `maxSurge: 1` with
+`maxUnavailable: 0` keeps a ready pod behind the Service the whole time, so the
+first redial lands on a pod that is waiting for it. Nothing in the Deployment
+shortens the gap: a longer `terminationGracePeriodSeconds` (or a `preStop`
+sleep) only postpones the close, and a second replica does not help because one
+charge point holds one session with the pod it dialled and a rolling update
+replaces that pod anyway. Community reports for the same model range between
+"reconnects immediately" and 6-19 minutes depending on firmware; 60 s is what
+this firmware does after a clean close, and no OCPP configuration key controls
+it (`WebSocketPingInterval` only affects detecting a silently dead link).
+
+Charging is not interrupted: the charger keeps the transaction and keeps
+reporting cumulative `MeterValues`, so the CSMS reconciles on the next one after
+the gap. If the gap matters for the graph, deploy while no car is charging.
+
+## Rolling out a merge without editing the tag
+
+`k8s/image-follow.yaml` installs a CronJob (`image-follow`, every 10 minutes)
+that asks GitHub which commit the last **successful** `publish.yml` run on
+`main` built and patches the Deployment only when its image differs. The
+Deployment keeps running a `sha-<commit>` tag, so a rollback is still a tag
+change, but nobody bumps that tag by hand after a merge.
+
+```sh
+kubectl apply -f k8s/image-follow.yaml
+kubectl -n ocpp-proxy create job --from=cronjob/image-follow image-follow-once
+kubectl -n ocpp-proxy logs job/image-follow-once
+```
+
+Its only two outcomes are these lines, and it exits 0 for both:
+
+```
+moved ghcr.io/.../autel-ev-ocpp-proxy:sha-2c14fb6... -> ghcr.io/...:sha-92dd9b8...
+already at sha-92dd9b8...
+```
+
+Why it works this way:
+
+- GitHub, not the registry, is the source of truth: the commit behind the last
+  successful publish is the commit that has an image, so a build that failed or
+  has not finished cannot be picked.
+- One anonymous API call per run (60 per hour unauthenticated, six used here). A
+  non-200 answer exits non-zero, leaves the Deployment alone, and the next run
+  in ten minutes retries.
+- No registry credentials are mounted and there is nothing to rotate; the job
+  behaves the same while the package is private and after it becomes public.
+- Its RBAC is `get` and `patch` on `Deployments` in one namespace.
+- The patch is an ordinary rolling update, so a bad image stalls the rollout
+  with the old pod still serving instead of emptying the Service.
+- Renaming `publish.yml` makes the job fail with `github api failed` rather
+  than silently following nothing.
+- `TARGET_NAMESPACE`, `TARGET_DEPLOYMENT`, `TARGET_CONTAINER` and `IMAGE_REPO`
+  are read from the environment; the defaults match `k8s/deployment.yaml`.
+
+Each bump it makes costs the ~60 s of `MeterValues` described above, because
+changing the tag replaces the pod. Roll back by setting the previous
+`sha-<commit>` tag by hand (`kubectl -n ocpp-proxy set image ...`); the next job
+run moves it forward again, so stop the CronJob
+(`kubectl -n ocpp-proxy patch cronjob image-follow -p '{"spec":{"suspend":true}}'`)
+if you want the rollback to stick.
+
 ## Policy changes without a restart
 
 ```sh

@@ -1,0 +1,203 @@
+# Keeps the Deployment's image tag in step with main, so nobody edits the
+# sha-<commit> tag by hand after a merge and the pod never runs a moving alias.
+#
+# How it works: every run asks GitHub which commit the last *successful*
+# publish.yml run on main built (one anonymous API call) and patches the
+# Deployment only when its image differs. GitHub is the source of truth rather
+# than the registry digest behind :latest, so a build that failed or has not
+# finished yet cannot be picked.
+#
+# No registry credentials are involved: there is nothing to rotate, and the job
+# behaves the same whether the package is public or private.
+#
+# The defaults match k8s/deployment.yaml. If your namespace, Deployment,
+# container or image differ, set TARGET_NAMESPACE, TARGET_DEPLOYMENT,
+# TARGET_CONTAINER and IMAGE_REPO on the CronJob; the script reads them from the
+# environment.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: image-follow
+  namespace: ocpp-proxy
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: image-follow
+  namespace: ocpp-proxy
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: image-follow
+  namespace: ocpp-proxy
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: image-follow
+subjects:
+  - kind: ServiceAccount
+    name: image-follow
+    namespace: ocpp-proxy
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: image-follow-script
+  namespace: ocpp-proxy
+data:
+  follow.py: |
+    import json
+    import os
+    import ssl
+    import urllib.error
+    import urllib.request
+
+    def setting(name, default):
+        return os.environ.get(name) or default
+
+    PUBLISH_REPO = setting("PUBLISH_REPO", "ha-homelab/autel-ev-ocpp-proxy")
+    PUBLISH_WORKFLOW = setting("PUBLISH_WORKFLOW", "publish.yml")
+    PUBLISH_BRANCH = setting("PUBLISH_BRANCH", "main")
+    IMAGE_REPO = setting("IMAGE_REPO", "ghcr.io/" + PUBLISH_REPO)
+    NAMESPACE = setting("TARGET_NAMESPACE", "ocpp-proxy")
+    DEPLOYMENT = setting("TARGET_DEPLOYMENT", "ocpp-proxy")
+    CONTAINER = setting("TARGET_CONTAINER", "ocpp-proxy")
+    SA = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+    RUNS = (
+        "https://api.github.com/repos/%s/actions/workflows/%s/runs"
+        "?branch=%s&status=success&per_page=1"
+        % (PUBLISH_REPO, PUBLISH_WORKFLOW, PUBLISH_BRANCH)
+    )
+
+
+    def http(url, headers=None, method="GET", data=None, ctx=None):
+        request = urllib.request.Request(url, method=method, data=data)
+        for key, value in (headers or {}).items():
+            request.add_header(key, value)
+        try:
+            with urllib.request.urlopen(request, timeout=30, context=ctx) as reply:
+                return reply.status, reply.read()
+        except urllib.error.HTTPError as error:
+            return error.code, error.read()
+
+
+    def last_published_commit():
+        status, body = http(
+            RUNS,
+            {"Accept": "application/vnd.github+json", "User-Agent": "image-follow"},
+        )
+        if status != 200:
+            raise SystemExit("github api failed: %s %s" % (status, body[:200]))
+        runs = json.loads(body).get("workflow_runs") or []
+        if not runs:
+            raise SystemExit("no successful %s run on %s yet" % (PUBLISH_WORKFLOW, PUBLISH_BRANCH))
+        return runs[0]["head_sha"]
+
+
+    def main():
+        wanted = "sha-" + last_published_commit()
+        image = "%s:%s" % (IMAGE_REPO, wanted)
+
+        headers = {"Authorization": "Bearer " + open(SA + "/token").read().strip()}
+        ctx = ssl.create_default_context(cafile=SA + "/ca.crt")
+        url = "https://kubernetes.default.svc/apis/apps/v1/namespaces/%s/deployments/%s" % (
+            NAMESPACE,
+            DEPLOYMENT,
+        )
+        status, body = http(url, headers, ctx=ctx)
+        if status != 200:
+            raise SystemExit("cannot read the deployment: %s" % status)
+        current = None
+        for container in json.loads(body)["spec"]["template"]["spec"]["containers"]:
+            if container["name"] == CONTAINER:
+                current = container["image"]
+        if current is None:
+            raise SystemExit("deployment has no container named %s" % CONTAINER)
+        if current == image:
+            print("already at %s" % wanted)
+            return
+
+        headers["Content-Type"] = "application/strategic-merge-patch+json"
+        patch = {
+            "metadata": {"annotations": {"ocpp-proxy/followed-tag": wanted}},
+            "spec": {"template": {"spec": {"containers": [{"name": CONTAINER, "image": image}]}}},
+        }
+        status, body = http(url, headers, method="PATCH", data=json.dumps(patch).encode(), ctx=ctx)
+        if status not in (200, 201):
+            raise SystemExit("patch failed: %s %s" % (status, body[:200]))
+        print("moved %s -> %s" % (current, image))
+
+
+    main()
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: image-follow
+  namespace: ocpp-proxy
+spec:
+  # A merge publishes within a couple of minutes; ten is quick enough and keeps
+  # the job out of the way. Each rollout it triggers costs the charge point's
+  # reconnect delay in MeterValues - see docs/operations.md.
+  schedule: "*/10 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 180
+      template:
+        spec:
+          restartPolicy: Never
+          serviceAccountName: image-follow
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: follow
+              image: python:3.12-slim
+              command: ["python3", "/scripts/follow.py"]
+              env:
+                - name: PUBLISH_REPO
+                  value: ha-homelab/autel-ev-ocpp-proxy
+                - name: PUBLISH_WORKFLOW
+                  value: publish.yml
+                - name: PUBLISH_BRANCH
+                  value: main
+                - name: IMAGE_REPO
+                  value: ghcr.io/ha-homelab/autel-ev-ocpp-proxy
+                - name: TARGET_NAMESPACE
+                  value: ocpp-proxy
+                - name: TARGET_DEPLOYMENT
+                  value: ocpp-proxy
+                - name: TARGET_CONTAINER
+                  value: ocpp-proxy
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 20m
+                  memory: 64Mi
+                limits:
+                  memory: 128Mi
+              volumeMounts:
+                - name: script
+                  mountPath: /scripts
+                  readOnly: true
+          volumes:
+            - name: script
+              configMap:
+                name: image-follow-script
