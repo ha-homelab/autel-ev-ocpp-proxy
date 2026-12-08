@@ -102,6 +102,7 @@ The full table, URL semantics and the policy file format are in
 | `OCPP_COOLDOWN` | `--cooldown` | `60` | seconds between dangerous commands |
 | `OCPP_ID_PREFIX` | `--id-prefix` | `h-` | message id prefix used towards the observer |
 | `OCPP_HEALTH_PATH` | `--health-path` | `/healthz` | health endpoint path |
+| `OCPP_STATE_PATH` | `--state-path` | `/state` | session state as JSON, so an updater can wait for idle |
 | `OCPP_DEBUG` | `--debug` | `false` | verbose logging |
 
 ## Deployments

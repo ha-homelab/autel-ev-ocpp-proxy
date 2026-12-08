@@ -23,6 +23,7 @@ enabled.
 | `OCPP_COOLDOWN` | `--cooldown` | `60` | Minimum seconds between two `Reset`, `UnlockConnector` or `UpdateFirmware` commands from the observer. |
 | `OCPP_ID_PREFIX` | `--id-prefix` | `h-` | Prefix added to OCPP message ids sent to the observer, so its replies can never be confused with the charge point's. |
 | `OCPP_HEALTH_PATH` | `--health-path` | `/healthz` | Path answered with `200 ok` for probes. |
+| `OCPP_STATE_PATH` | `--state-path` | `/state` | Path answered with the session as JSON: `idle`, `transactionId`, `chargePoint`, `upstream`, `shadow`. `image-follow` reads it to wait for the end of a transaction. |
 | `OCPP_DEBUG` | `--debug` | `false` | `DEBUG` logging, including the `websockets` library's per-connection lines. |
 
 ## Upstream URL and path

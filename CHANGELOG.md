@@ -20,6 +20,10 @@
   successful `publish.yml` run on `main` and patches the Deployment's
   `sha-<commit>` tag, so a merge no longer needs a hand edit while the pod still
   runs a commit rather than a moving alias.
+- The proxy answers `/state` (`OCPP_STATE_PATH`) with `idle`, `transactionId`
+  and whether the charge point, upstream and shadow sessions are up, and
+  `image-follow` waits for an idle session before it bumps the tag; an
+  unreachable endpoint falls back to patching at once.
 - Document both in `docs/operations.md`, including the measured cost of any
   restart or image bump: about 60 seconds without `MeterValues`, because the
   charge point redials on its own timer after a clean close.
