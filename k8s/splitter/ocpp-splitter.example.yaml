@@ -1,0 +1,187 @@
+# Template for running the proxy in its own namespace: Namespace, Deployment,
+# Service and Ingress in one applyable file.
+#
+#   cp k8s/splitter/ocpp-splitter.example.yaml k8s/splitter/ocpp-splitter.yaml
+#   $EDITOR k8s/splitter/ocpp-splitter.yaml   # upstream URL, shadow URL, cp id
+#   kubectl diff -f k8s/splitter/ocpp-splitter.yaml
+#   kubectl apply -f k8s/splitter/ocpp-splitter.yaml
+#
+# The filled-in file is git-ignored: it holds the real CSMS address, the charge
+# point id and the cluster's own host names. Only this example is published.
+#
+# Anything that shows up in the diff besides the image tag and the followed-tag
+# annotation (both owned by the image-follow CronJob, which holds a bump while a
+# transaction runs) is real drift.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ocpp-splitter
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ocpp-splitter
+  namespace: ocpp-splitter
+  annotations:
+    # Written by the image-follow CronJob together with the image tag, so this
+    # file describes the state a fresh apply aims at. kubectl diff still shows
+    # the pair while a published commit has not been rolled out yet (the job
+    # holds the bump while a transaction runs).
+    ocpp-splitter/followed-tag: sha-<commit>
+spec:
+  replicas: 1
+  # Rolling replacement, not Recreate: the new pod must pass readiness while the
+  # old one still holds the Service endpoint, so the charge point always finds a
+  # listening process. Two pods may overlap for a second; only the one the charge
+  # point connects to opens an upstream session, so the CSMS never sees two.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: ocpp-splitter
+  template:
+    metadata:
+      labels:
+        app: ocpp-splitter
+    spec:
+      # Reachability does not depend on which node runs this pod: the charge
+      # point resolves the upstream name through the router's DNS override to the
+      # cluster ingress, and Traefik routes by Host header to this Service. So the
+      # pod is free to float.
+      #
+      # Optional: prefer the node that already holds the image, or keep the pod
+      # away from a node whose kubelet or image pulls stall. Node names are ours,
+      # so the example leaves the block out.
+      #affinity:
+      #  nodeAffinity:
+      #    preferredDuringSchedulingIgnoredDuringExecution:
+      #      - weight: 100
+      #        preference:
+      #          matchExpressions:
+      #            - key: kubernetes.io/hostname
+      #              operator: In
+      #              values: ["node-a"]
+      # The published image is a private GHCR package, so the pod pulls it with
+      # the read-only registry secret the cluster already uses elsewhere.
+      imagePullSecrets:
+        - name: ghcr-pull
+      containers:
+        - name: splitter
+          # Built by .github/workflows/publish.yml from that exact commit, with
+          # websockets already installed: the process listens within a second, so
+          # a restart is no longer a hole in the route. The sha- tag keeps the pod
+          # on exactly the reviewed source (no pip at start, no ConfigMap copy).
+          #
+          # Do not bump this tag by hand after a merge: the image-follow CronJob
+          # (image-follow.yaml) asks GitHub for the commit behind the last
+          # successful publish.yml run every 10 minutes and patches this
+          # Deployment when it differs - but holds the patch while a transaction
+          # is running. The value here is only the starting point for a fresh
+          # apply.
+          image: ghcr.io/ha-homelab/autel-ev-ocpp-proxy:sha-<commit>
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OCPP_PORT
+              value: "9000"
+            - name: OCPP_UPSTREAM_URL
+              value: "ws://csms.example.com/ocpp"
+            # Optional: connect to these addresses instead of resolving the host
+            # above. Useful on an inline gateway with unreliable DNS.
+            #- name: OCPP_UPSTREAM_HOSTS
+            #  value: "203.0.113.10,203.0.113.11"
+            - name: OCPP_SHADOW_URL
+              value: "ws://homeassistant.homeassistant.svc.cluster.local:9000"
+            - name: OCPP_SHADOW_CPID
+              value: "garage_charger"
+            - name: OCPP_POLICY
+              value: "idle-only"
+          ports:
+            - containerPort: 9000
+              name: ocpp
+          # All three probes check the listener from inside the container instead
+          # of over the network: a constrained node makes kubelet's own dials flap
+          # first, and an exec check only fails when the listener is really gone.
+          # Readiness is what keeps Traefik from sending a new charge point
+          # connection into a process that is not listening yet; the startup probe
+          # gives a slow image pull room before liveness starts counting.
+          startupProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - import socket; s=socket.create_connection(("127.0.0.1",9000),2); s.close()
+            periodSeconds: 5
+            timeoutSeconds: 4
+            failureThreshold: 24
+          readinessProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - import socket; s=socket.create_connection(("127.0.0.1",9000),2); s.close()
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          # Liveness stays generous so a wedged process still restarts, but a
+          # busy node cannot kill a live charging session.
+          livenessProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - import socket; s=socket.create_connection(("127.0.0.1",9000),2); s.close()
+            periodSeconds: 60
+            timeoutSeconds: 10
+            failureThreshold: 5
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ocpp-splitter
+  namespace: ocpp-splitter
+spec:
+  # NodePort as well as ClusterIP: Traefik reaches the pod through the cluster
+  # address, and the node port is how you prove from outside the cluster that
+  # the process is listening.
+  type: NodePort
+  selector:
+    app: ocpp-splitter
+  ports:
+    - name: ocpp
+      port: 9000
+      targetPort: 9000
+      nodePort: 30080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ocpp-splitter
+  namespace: ocpp-splitter
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web
+spec:
+  ingressClassName: traefik
+  rules:
+    # The name the charge point dials; the router answers it with the cluster
+    # ingress address (a DNS override with TTL 0), so Traefik routes the
+    # connection here by Host header. Use the real CSMS host name in the local
+    # copy.
+    - host: ocpp.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ocpp-splitter
+                port:
+                  number: 9000
