@@ -96,6 +96,17 @@ moved ghcr.io/.../autel-ev-ocpp-proxy:sha-2c14fb6... -> ghcr.io/...:sha-92dd9b8.
 already at sha-92dd9b8...
 ```
 
+Expect the tag to move on a **later** run, not the first one after a merge. The
+GitHub runs list trails a finished run by a few seconds, and `publish.yml`
+needs under a minute on its own, so a job that fires moments after a merge
+still sees the previous commit as the newest success and prints
+`already at sha-<old>`. That is not a failure and loses nothing: the next run
+ten minutes later finds the new commit and patches the Deployment. Seen after
+the `731a5e7` merge: the first run reported the previous commit, because the
+publish run for `731a5e7` finished only at `05:50:31`. A merge therefore reaches
+the cluster within one schedule interval, and its ~60 s of `MeterValues` is
+paid then, not at merge time.
+
 Why it works this way:
 
 - GitHub, not the registry, is the source of truth: the commit behind the last
