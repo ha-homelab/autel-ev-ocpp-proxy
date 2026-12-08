@@ -10,6 +10,12 @@
 - Publish `linux/amd64` and `linux/arm64` images to GHCR on every push to `main`
   and on `v*` tags, tagged `sha-<commit>` so a Deployment can pin exactly the
   reviewed source instead of installing dependencies at start.
+- `k8s/deployment.yaml` now matches what a real deployment runs: the published
+  image, an exec readiness probe, and a rolling replacement
+  (`maxSurge: 1`, `maxUnavailable: 0`) instead of `Recreate`, so a restart no
+  longer drops the Service endpoint before the new pod listens.
+- The deployment docs present the published image as the default and mark the
+  source-mounting fallback as a slow start that needs readiness.
 
 ## 1.0.0
 

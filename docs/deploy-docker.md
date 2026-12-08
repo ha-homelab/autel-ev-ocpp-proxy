@@ -83,6 +83,11 @@ and one pure-Python dependency, so builds are quick.
 
 ## Publishing an image (optional)
 
+Every push to `main` and every `v*` tag already publishes
+`ghcr.io/ha-homelab/autel-ev-ocpp-proxy` for `linux/amd64` and `linux/arm64`
+(`sha-<commit>`, `latest`, and `vX.Y.Z` for release tags), so a consumer can pull
+an image without building one. To publish your own build instead:
+
 ```sh
 docker tag ocpp-proxy:1.0.0 ghcr.io/<owner>/autel-ev-ocpp-proxy:1.0.0
 docker push ghcr.io/<owner>/autel-ev-ocpp-proxy:1.0.0
