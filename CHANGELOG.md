@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0 - Unreleased
+
+- Add `scripts/use-k8s-source-configmap.sh`: it renders the code ConfigMap from
+  this repository's `ocpp_proxy.py`, so a Deployment can run the reviewed source
+  without a published image and the pod cannot drift from the repository.
+- Document that layout in `docs/deploy-kubernetes.md`, including the startup
+  delay of a container that installs its dependency at start.
+
 ## 1.0.0
 
 First public release.
