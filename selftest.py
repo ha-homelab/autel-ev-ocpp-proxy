@@ -126,6 +126,7 @@ def state_check():
     state = json.loads(body)
     assert state["idle"] is True and state["transactionId"] is None, state
     assert "chargePoint" in state and "upstream" in state and "shadow" in state, state
+    assert state["shadowDropped"] == 0 and state["shadowBuffered"] == 0, state
 
 
 async def routing_test():
@@ -242,6 +243,58 @@ async def snapshot_test():
     assert frames[1][3]["status"] == "Faulted", frames[1]
     assert frames[2][3]["meterValue"] == [{"x": 1}], frames[2]
     print("SNAPSHOT TEST OK")
+
+
+async def overflow_test():
+    """A full shadow buffer must count and log drops, not lose frames silently."""
+    cfg = build_config()
+    s = sp.Splitter(cfg)
+    s.shadow = None
+    frame = json.dumps(
+        [2, "m-1", "MeterValues", {"connectorId": 1, "transactionId": 1, "meterValue": []}]
+    )
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    class FakeShadow:
+        closed = False
+
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, raw):
+            self.sent.append(raw)
+
+    handler = Capture()
+    sp.LOG.addHandler(handler)
+    try:
+        for index in range(sp.SHADOW_BUFFER_LIMIT):
+            await s.mirror_to_shadow(frame, "m-%d" % index)
+        assert len(s.shadow_buffer) == sp.SHADOW_BUFFER_LIMIT, len(s.shadow_buffer)
+        assert s.stats["shadow_dropped"] == 0, s.stats
+        await s.mirror_to_shadow(frame, "overflow-1")
+        await s.mirror_to_shadow(frame, "overflow-2")
+        assert len(s.shadow_buffer) == sp.SHADOW_BUFFER_LIMIT, "the buffer must stay bounded"
+        assert s.stats["shadow_dropped"] == 2, s.stats
+        state = sp.session_state(s)
+        assert state["shadowDropped"] == 2, state
+        assert state["shadowBuffered"] == sp.SHADOW_BUFFER_LIMIT, state
+        warnings = [line for line in records if "shadow buffer full" in line]
+        assert len(warnings) == 2, records
+        assert "2 dropped in total" in warnings[-1], warnings
+
+        s.shadow = FakeShadow()
+        await s.flush_shadow()
+        assert len(s.shadow.sent) == sp.SHADOW_BUFFER_LIMIT, len(s.shadow.sent)
+        assert s.shadow_buffer == [], s.shadow_buffer
+        assert any("drop 2 frames" in line for line in records), records
+        assert s.stats["shadow_dropped"] == 2, s.stats
+    finally:
+        sp.LOG.removeHandler(handler)
+    print("OVERFLOW TEST OK")
 
 
 def policy_test():
@@ -368,5 +421,6 @@ if __name__ == "__main__":
     asyncio.run(routing_test())
     policy_test()
     asyncio.run(snapshot_test())
+    asyncio.run(overflow_test())
     asyncio.run(config_test())
     print("SELFTEST OK")

@@ -68,10 +68,19 @@ state. The proxy therefore keeps a rolling snapshot:
 - the last `MeterValues`.
 
 Whenever the shadow session (re)connects the proxy replays the
-`BootNotification`, flushes frames buffered while the shadow was away (up to
-200) and then replays the snapshot with fresh ids. Values already reported are
-updated instead of duplicated, and a restart of Home Assistant therefore shows
-current state within seconds.
+`BootNotification`, flushes frames buffered while the shadow was away and then
+replays the snapshot with fresh ids. Values already reported are updated instead
+of duplicated, and a restart of Home Assistant therefore shows current state
+within seconds.
+
+The queue holds at most `SHADOW_BUFFER_LIMIT` (200) frames. It is bounded on
+purpose: a long session must not grow the proxy's memory while the observer is
+away. A frame that does not fit is dropped, counted in `shadow_dropped` and
+logged as `shadow buffer full`, and the next successful flush reports how many
+frames were lost; `/state` exposes the same number as `shadowDropped` together
+with the frames still held as `shadowBuffered`. Only the mirror loses those
+frames: the upstream CSMS session is unaffected. A flush that fails part-way
+counts the frames it could not send instead of discarding them silently.
 
 ## Connection lifecycle
 
