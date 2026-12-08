@@ -7,10 +7,16 @@ metadata:
     app: ocpp-proxy
 spec:
   replicas: 1
-  # One charge point, one proxy: never run two replicas against the same CSMS
-  # session, and never roll two pods at once.
+  # Replace the pod without leaving a hole in the route: the new pod starts, the
+  # readiness probe confirms it listens, and only then does the old one lose its
+  # Service endpoint. Two pods may overlap for a moment, but only the pod the
+  # charge point actually connects to opens an upstream session, so the CSMS
+  # never sees two sessions for one charge point.
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: ocpp-proxy
@@ -28,7 +34,10 @@ spec:
           type: RuntimeDefault
       containers:
         - name: ocpp-proxy
-          image: ghcr.io/ha-homelab/autel-ev-ocpp-proxy:1.0.0
+          # Published by .github/workflows/publish.yml for linux/amd64 and
+          # linux/arm64. :latest follows main; pin sha-<commit> or vX.Y.Z for a
+          # deployment you want to be able to roll back precisely.
+          image: ghcr.io/ha-homelab/autel-ev-ocpp-proxy:latest
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:
@@ -39,20 +48,38 @@ spec:
           ports:
             - name: ocpp
               containerPort: 8080
+          # The probes check the listener inside the container rather than over
+          # the pod network: the readiness gate is what keeps an ingress from
+          # routing a charge point into a process that is not accepting yet, and
+          # an exec check answers that without depending on the kubelet reaching
+          # the pod IP. Use httpGet on /healthz instead if you prefer to probe
+          # the HTTP endpoint through the pod network.
+          startupProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - import socket; s=socket.create_connection(("127.0.0.1",8080),2); s.close()
+            periodSeconds: 5
+            timeoutSeconds: 4
+            failureThreshold: 24
           readinessProbe:
-            httpGet:
-              path: /healthz
-              port: ocpp
-            initialDelaySeconds: 3
-            periodSeconds: 10
-            timeoutSeconds: 2
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: ocpp
-            initialDelaySeconds: 10
-            periodSeconds: 20
+            exec:
+              command:
+                - python3
+                - -c
+                - import socket; s=socket.create_connection(("127.0.0.1",8080),2); s.close()
+            periodSeconds: 5
             timeoutSeconds: 3
+            failureThreshold: 2
+          livenessProbe:
+            exec:
+              command:
+                - python3
+                - -c
+                - import socket; s=socket.create_connection(("127.0.0.1",8080),2); s.close()
+            periodSeconds: 60
+            timeoutSeconds: 10
             failureThreshold: 5
           resources:
             requests:

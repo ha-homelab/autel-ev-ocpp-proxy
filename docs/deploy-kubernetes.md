@@ -1,18 +1,33 @@
 # Deploy on Kubernetes or k3s
 
 The manifests in `k8s/` are a starting point: one replica, no cluster-wide
-permissions, HTTP probes on `/healthz`.
+permissions, readiness and liveness probes that check the listener.
 
-## 1. Build and publish an image
+## 1. Choose an image
+
+Every push to `main` and every `v*` tag publishes the image to GHCR for
+`linux/amd64` and `linux/arm64` (`.github/workflows/publish.yml`):
+
+```
+ghcr.io/ha-homelab/autel-ev-ocpp-proxy:sha-<commit>   # exactly this commit
+ghcr.io/ha-homelab/autel-ev-ocpp-proxy:latest        # follows main
+ghcr.io/ha-homelab/autel-ev-ocpp-proxy:vX.Y.Z        # release tags
+```
+
+Set `image:` in `k8s/deployment.yaml` to a `sha-` or `v` tag rather than
+`:latest`: the image then runs exactly the source you reviewed, and rollback is
+a tag change. Dependencies are installed in the image, so the process listens
+within a second of container start.
+
+To build your own instead:
 
 ```sh
 docker build -t registry.example.com/ocpp-proxy:1.0.0 .
 docker push registry.example.com/ocpp-proxy:1.0.0
 ```
 
-Then set `image:` in `k8s/deployment.yaml`. Alternatives: build on the node
-with `k3s ctr images import`, or use a `nodeSelector` for a node with the image
-already present. Avoid `:latest`; a pinned tag makes rollback trivial.
+Other options: build on the node with `k3s ctr images import`, or use a
+`nodeSelector` for a node with the image already present.
 
 ## 2. Configure
 
@@ -80,10 +95,16 @@ while the process is busy.
 
 ## 6. One replica, always
 
-A charge point has one WebSocket. Two proxy replicas would fight over the same
-upstream session, and the charge point would see random disconnects. The
-Deployment therefore uses `strategy: Recreate` and `replicas: 1`; do not add
-an HPA and do not use a rolling update strategy.
+A charge point has one WebSocket. Two proxy replicas that both hold a session
+for it would fight over the upstream connection, and the charge point would see
+random disconnects. Keep `replicas: 1` and do not add an HPA.
+
+A rolling replacement is safe, and it is what the manifest does: the proxy only
+opens an upstream session for a charge point that is connected to that pod, so a
+new pod that has no charge point yet is idle. `maxSurge: 1` with
+`maxUnavailable: 0` and a readiness probe means the old pod stays in the Service
+until the new one is listening, so a restart does not leave a hole in the route
+and the charge point reconnects to a pod that is ready for it.
 
 ## 7. Updating
 
@@ -96,7 +117,8 @@ kubectl -n ocpp-proxy logs deploy/ocpp-proxy -f
 
 The pod terminates in about two seconds: the proxy closes the charge point and
 CSMS sessions with code `1001`, then exits. The charge point reconnects on its
-own schedule, so update while no car is charging.
+own schedule to whichever ready pod the Service points at; with the rolling
+update in the manifest the new pod is already listening by then.
 
 Rollback:
 
@@ -115,6 +137,12 @@ kubectl -n ocpp-proxy rollout undo deploy/ocpp-proxy
   `POLICY` lines tell you why an observer command was refused.
 
 ## Running the source file without a published image
+
+Prefer the published image. This fallback exists for setups with no registry at
+all, and it costs a startup window: the container installs its dependency before
+it listens, so for tens of seconds it accepts a connection and answers nothing.
+Keep readiness enabled if you use it, so a Service or ingress only sends traffic
+to a pod that is already listening.
 
 A deployment can mount the current source straight from this repository instead
 of building and publishing an image:
@@ -136,6 +164,8 @@ keep in sync. The matching container section:
           command:
             - sh
             - -c
+            # Slow start; readiness keeps the Service endpoint away until the
+            # listener exists.
             - pip install --no-cache-dir --quiet websockets==12.0 && exec python3 -u /app/ocpp_proxy.py
           envFrom:
             - configMapRef:
