@@ -2,6 +2,11 @@
 
 ## 1.1.0 - Unreleased
 
+- Add `/snapshot` (`OCPP_SNAPSHOT_PATH`): the session state plus the charge
+  point's last `StatusNotification` status and last value of each metered
+  measurand, with UTC timestamps. A device on the same network can read the
+  charger while the internet and Home Assistant are unreachable. Values are
+  stored as sent, with their unit and no conversion; `/state` is unchanged.
 - The shadow queue is bounded at `SHADOW_BUFFER_LIMIT` frames and no longer drops
   silently: every frame it cannot hold is counted and logged, the next flush
   reports how many were lost, and `/state` carries `shadowDropped` and
