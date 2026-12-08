@@ -4,6 +4,15 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    # A merge that only touches prose, the licence or the workflows cannot
+    # change the image, and every rebuild triggers an image-follow rollout that
+    # costs the charge point's ~60 s reconnect gap (docs/operations.md). Tag
+    # pushes are unaffected: path filters are not evaluated for tags.
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+      - "LICENSE"
+      - ".github/**"
   workflow_dispatch:
 
 permissions:

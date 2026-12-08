@@ -122,6 +122,9 @@ Why it works this way:
   with the old pod still serving instead of emptying the Service.
 - Renaming `publish.yml` makes the job fail with `github api failed` rather
   than silently following nothing.
+- A merge that changes only `docs/`, Markdown, `LICENSE` or `.github/` builds no
+  image (`publish.yml` ignores those paths), so there is nothing to roll and the
+  job keeps reporting `already at`.
 - `TARGET_NAMESPACE`, `TARGET_DEPLOYMENT`, `TARGET_CONTAINER` and `IMAGE_REPO`
   are read from the environment; the defaults match `k8s/deployment.yaml`.
 
@@ -131,6 +134,41 @@ changing the tag replaces the pod. Roll back by setting the previous
 run moves it forward again, so stop the CronJob
 (`kubectl -n ocpp-proxy patch cronjob image-follow -p '{"spec":{"suspend":true}}'`)
 if you want the rollback to stick.
+
+### Noticing a job that stopped moving the tag
+
+A failed run leaves nothing behind in the Deployment: the pod keeps serving the
+image it has, so the only symptom is that a merge never arrives. The CronJob's
+own status is enough to see it. `lastScheduleTime` moves every ten minutes,
+`lastSuccessfulTime` only after a run that exited 0 - which both `moved` and
+`already at` do, so a missing update means every run is failing:
+
+```sh
+kubectl -n ocpp-proxy get cronjob image-follow \
+  -o jsonpath='{.status.lastScheduleTime} {.status.lastSuccessfulTime}{"\n"}'
+```
+
+More than about twenty minutes between the two means the last two runs failed.
+The three failed Jobs kept by `failedJobsHistoryLimit` and their logs name the
+cause:
+
+```sh
+kubectl -n ocpp-proxy get jobs
+kubectl -n ocpp-proxy logs job/<failed job>
+```
+
+Nothing alerts on this; those two fields are the check.
+
+It does not catch a broken `publish.yml`. There the job keeps reporting
+`already at sha-<old>` while `main` has moved on, because no new image was
+published at all. When a merge seems to have gone nowhere, compare the running
+tag with `main`:
+
+```sh
+kubectl -n ocpp-proxy get deploy ocpp-proxy \
+  -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+git rev-parse --short=12 origin/main    # the tag suffix should start with this
+```
 
 ## Policy changes without a restart
 
