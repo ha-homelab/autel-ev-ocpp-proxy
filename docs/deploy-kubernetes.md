@@ -113,3 +113,43 @@ kubectl -n ocpp-proxy rollout undo deploy/ocpp-proxy
   long-lived charge point sessions.
 - `kubectl -n ocpp-proxy logs -f` shows the same lines as the systemd journal;
   `POLICY` lines tell you why an observer command was refused.
+
+## Running the source file without a published image
+
+A deployment can mount the current source straight from this repository instead
+of building and publishing an image:
+
+```sh
+./scripts/use-k8s-source-configmap.sh
+kubectl -n ocpp-proxy rollout restart deployment/ocpp-proxy
+```
+
+The script renders the ConfigMap from `ocpp_proxy.py` in the working tree, so
+`kubectl -n ocpp-proxy get configmap ocpp-proxy-src -o jsonpath='{.data.ocpp_proxy\.py}'`
+returns exactly the file you reviewed; there is no second copy of the code to
+keep in sync. The matching container section:
+
+```yaml
+      containers:
+        - name: proxy
+          image: python:3.12-slim
+          command:
+            - sh
+            - -c
+            - pip install --no-cache-dir --quiet websockets==12.0 && exec python3 -u /app/ocpp_proxy.py
+          envFrom:
+            - configMapRef:
+                name: ocpp-proxy
+          volumeMounts:
+            - name: source
+              mountPath: /app
+      volumes:
+        - name: source
+          configMap:
+            name: ocpp-proxy-src
+```
+
+Installing the dependency at start delays the listener by up to a minute on a
+slow node. Give the pod a `startupProbe` on `/healthz` and keep readiness
+lenient: a flapping readiness gate drops the pod from the Service, and the
+charge point then loses its route.
