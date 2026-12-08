@@ -9,17 +9,6 @@ The charge point keeps its normal connection and behaviour. Nothing is
 invented, re-ordered or dropped: the upstream CSMS sees exactly the frames it
 saw before, and the observer sees a mirror of the same traffic.
 
-```
-                       +-------------------------------+
-                       |        ocpp-proxy             |
-  charge point         |                               |        upstream CSMS
-  (OCPP 1.6-J)  <----> |  charge point session         | <----> (owns sessions)
-   ws://host/<cp-id>   |    |                          |
-                       |    +--> mirror (ids rewritten)| <----> shadow CSMS
-                       |    +--> command arbitration   |        (Home Assistant)
-                       +-------------------------------+
-```
-
 ```mermaid
 flowchart LR
     CP["Charge point"] -- "OCPP 1.6-J ws" --> P["ocpp-proxy"]
@@ -27,7 +16,7 @@ flowchart LR
     UP -- "commands" --> P
     P -- "CALLs only, ids prefixed" --> SH["Shadow CSMS (Home Assistant)"]
     SH -- "CALL result" --> P
-    P -- "allowed commands only" --> CP2["Charge point"]
+    P -- "allowed commands only" --> CP
 ```
 
 ## Why
