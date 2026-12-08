@@ -7,6 +7,9 @@
   without a published image and the pod cannot drift from the repository.
 - Document that layout in `docs/deploy-kubernetes.md`, including the startup
   delay of a container that installs its dependency at start.
+- Publish `linux/amd64` and `linux/arm64` images to GHCR on every push to `main`
+  and on `v*` tags, tagged `sha-<commit>` so a Deployment can pin exactly the
+  reviewed source instead of installing dependencies at start.
 
 ## 1.0.0
 
