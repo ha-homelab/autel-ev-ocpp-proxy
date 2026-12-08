@@ -8,3 +8,9 @@ logs/
 *.log
 .coverage
 .pytest_cache/
+
+# Live cluster manifests for our own namespace: the real CSMS address, charge
+# point id, node names and in-cluster service names. Only the examples are
+# published; copy one, fill it in, and keep the copy here.
+k8s/splitter/*.yaml
+!k8s/splitter/*.example.yaml
