@@ -82,6 +82,21 @@ with the frames still held as `shadowBuffered`. Only the mirror loses those
 frames: the upstream CSMS session is unaffected. A flush that fails part-way
 counts the frames it could not send instead of discarding them silently.
 
+`/snapshot` (`OCPP_SNAPSHOT_PATH`) answers with the same session fields plus the
+last value of each metered measurand and the last connector status. A device on
+the same network can poll it while the internet and Home Assistant are down, so
+the charger stays visible without the vendor cloud. Values are stored exactly as
+the charge point sent them, with their unit and no conversion; only the listed
+measurands are kept and a newer frame replaces an older one. `meterUpdatedAt`
+and `statusUpdatedAt` are UTC timestamps, which lets a reader decide how old a
+reading is.
+
+```json
+{"chargePoint": true, "idle": true, "meter": {"Power.Active.Import": {"value": 7412.5, "unit": "W"}},
+ "meterUpdatedAt": "2026-12-08T10:00:00Z", "shadow": true, "shadowBuffered": 0, "shadowDropped": 0,
+ "status": "Charging", "statusUpdatedAt": "2026-12-08T09:59:58Z", "transactionId": 4109, "upstream": true}
+```
+
 ## Connection lifecycle
 
 - Upstream connect failure closes the charge point socket with code `1011`

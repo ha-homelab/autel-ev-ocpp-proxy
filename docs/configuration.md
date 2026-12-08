@@ -24,6 +24,7 @@ enabled.
 | `OCPP_ID_PREFIX` | `--id-prefix` | `h-` | Prefix added to OCPP message ids sent to the observer, so its replies can never be confused with the charge point's. |
 | `OCPP_HEALTH_PATH` | `--health-path` | `/healthz` | Path answered with `200 ok` for probes. |
 | `OCPP_STATE_PATH` | `--state-path` | `/state` | Path answered with the session as JSON: `idle`, `transactionId`, `chargePoint`, `upstream`, `shadow`, `shadowDropped`, `shadowBuffered`. `image-follow` reads it to wait for the end of a transaction; the last two report observer frames lost while the queue was full and frames still waiting. |
+| `OCPP_SNAPSHOT_PATH` | `--snapshot-path` | `/snapshot` | Path answered with the session state plus `status`, `statusUpdatedAt`, `meter` (last value per measurand) and `meterUpdatedAt`. A device on the same network reads it without internet or Home Assistant; `/state` is unchanged. |
 | `OCPP_DEBUG` | `--debug` | `false` | `DEBUG` logging, including the `websockets` library's per-connection lines. |
 
 ## Upstream URL and path

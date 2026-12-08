@@ -129,6 +129,25 @@ def state_check():
     assert state["shadowDropped"] == 0 and state["shadowBuffered"] == 0, state
 
 
+def snapshot_check():
+    """GET /snapshot must answer with the session keys plus empty telemetry."""
+    data = http_get("/snapshot")
+    assert data.startswith(b"HTTP/1.1 200"), data[:80]
+    body = data.split(b"\r\n\r\n", 1)[1]
+    snap = json.loads(body)
+    assert snap["idle"] is True and snap["transactionId"] is None, snap
+    assert snap["status"] is None and snap["meter"] == {}, snap
+    assert snap["statusUpdatedAt"] is None and snap["meterUpdatedAt"] is None, snap
+    for key in (
+        "chargePoint",
+        "upstream",
+        "shadow",
+        "shadowDropped",
+        "shadowBuffered",
+    ):
+        assert key in snap, snap
+
+
 async def routing_test():
     cfg = build_config()
     async with websockets.serve(upstream_handler, "127.0.0.1", UP_PORT), websockets.serve(
@@ -140,6 +159,7 @@ async def routing_test():
         # that also runs the proxy under test.
         await asyncio.to_thread(healthz_check)
         await asyncio.to_thread(state_check)
+        await asyncio.to_thread(snapshot_check)
 
         cp = await websockets.connect(
             "ws://127.0.0.1:%d/EXAMPLE-CP-1" % LISTEN_PORT,
@@ -243,6 +263,108 @@ async def snapshot_test():
     assert frames[1][3]["status"] == "Faulted", frames[1]
     assert frames[2][3]["meterValue"] == [{"x": 1}], frames[2]
     print("SNAPSHOT TEST OK")
+
+
+async def telemetry_snapshot_test():
+    """Status and meter values are stored as sent, and the newest value wins."""
+    cfg = build_config()
+    s = sp.Splitter(cfg)
+    base = sp.session_state(s)
+    snap = sp.telemetry_snapshot(s)
+    assert snap["status"] is None and snap["meter"] == {}, snap
+    assert set(snap) == set(base) | {
+        "status",
+        "statusUpdatedAt",
+        "meter",
+        "meterUpdatedAt",
+    }, snap
+
+    s.track_telemetry("StatusNotification", {"connectorId": 1, "status": "Charging"})
+    s.track_telemetry(
+        "MeterValues",
+        {
+            "connectorId": 1,
+            "transactionId": 42,
+            "meterValue": [
+                {
+                    "timestamp": "2026-12-08T10:00:00Z",
+                    "sampledValue": [
+                        {
+                            "value": "313014",
+                            "measurand": "Energy.Active.Import.Register",
+                            "unit": "Wh",
+                        },
+                        {"value": "7412.5", "measurand": "Power.Active.Import", "unit": "W"},
+                        {"value": "32.1", "measurand": "Current.Import.Phase.L1", "unit": "A"},
+                        {"value": "231.4", "measurand": "Voltage", "unit": "V"},
+                        {"value": "88", "measurand": "Temperature", "unit": "C"},
+                        {"value": "0", "measurand": "Power.Active.Export", "unit": "W"},
+                    ],
+                }
+            ],
+        },
+    )
+    snap = sp.telemetry_snapshot(s)
+    assert snap["status"] == "Charging", snap
+    assert snap["meter"]["Power.Active.Import"] == {"value": 7412.5, "unit": "W"}, snap
+    assert snap["meter"]["Energy.Active.Import.Register"] == {
+        "value": 313014.0,
+        "unit": "Wh",
+    }, snap
+    assert "Temperature" not in snap["meter"], snap
+    assert "Power.Active.Export" not in snap["meter"], snap
+    assert snap["meterUpdatedAt"].endswith("Z"), snap
+    assert snap["statusUpdatedAt"].endswith("Z"), snap
+
+    # A newer frame replaces the value instead of keeping two entries.
+    s.track_telemetry(
+        "MeterValues",
+        {
+            "connectorId": 1,
+            "transactionId": 42,
+            "meterValue": [
+                {
+                    "sampledValue": [
+                        {"value": "7450", "measurand": "Power.Active.Import", "unit": "W"}
+                    ]
+                }
+            ],
+        },
+    )
+    snap = sp.telemetry_snapshot(s)
+    assert snap["meter"]["Power.Active.Import"]["value"] == 7450.0, snap
+    assert len(snap["meter"]) == 4, snap["meter"]
+
+    # A sample without a measurand is the active energy register (OCPP 1.6).
+    s.track_telemetry(
+        "MeterValues",
+        {
+            "connectorId": 1,
+            "transactionId": 42,
+            "meterValue": [{"sampledValue": [{"value": "313100", "unit": "Wh"}]}],
+        },
+    )
+    snap = sp.telemetry_snapshot(s)
+    assert snap["meter"]["Energy.Active.Import.Register"]["value"] == 313100.0, snap
+
+    # A broken frame must not crash the proxy or wipe the last good reading.
+    s.track_telemetry(
+        "MeterValues",
+        {
+            "connectorId": 1,
+            "meterValue": [
+                {"sampledValue": [{"value": "n/a", "measurand": "Power.Active.Import"}]}
+            ],
+        },
+    )
+    s.track_telemetry("MeterValues", {"connectorId": 1, "meterValue": "not a list"})
+    s.track_telemetry("Heartbeat", {})
+    snap = sp.telemetry_snapshot(s)
+    assert snap["meter"]["Power.Active.Import"]["value"] == 7450.0, snap
+
+    # /state keeps its exact keys: image-follow parses it field by field.
+    assert "meter" not in sp.session_state(s)
+    print("TELEMETRY SNAPSHOT TEST OK")
 
 
 async def overflow_test():
@@ -471,6 +593,7 @@ if __name__ == "__main__":
     asyncio.run(routing_test())
     policy_test()
     asyncio.run(snapshot_test())
+    asyncio.run(telemetry_snapshot_test())
     asyncio.run(overflow_test())
     asyncio.run(flush_failure_test())
     asyncio.run(config_test())

@@ -99,6 +99,30 @@ ENV_PREFIX = "OCPP_"
 # of a long session.
 SHADOW_BUFFER_LIMIT = 200
 
+# Readings kept for the local snapshot. The list is fixed on purpose: the charge
+# point sends many measurands, and a consumer on the LAN only needs the ones a
+# charger dashboard shows. Units stay exactly as the charge point sent them.
+METERED_MEASURANDS = (
+    "Energy.Active.Import.Register",
+    "Power.Active.Import",
+    "Power.Active.Import.Phase.L1",
+    "Power.Active.Import.Phase.L2",
+    "Power.Active.Import.Phase.L3",
+    "Current.Import",
+    "Current.Import.Phase.L1",
+    "Current.Import.Phase.L2",
+    "Current.Import.Phase.L3",
+    "Voltage",
+    "Voltage.Phase.L1",
+    "Voltage.Phase.L2",
+    "Voltage.Phase.L3",
+)
+
+
+def utc_stamp():
+    """Second-resolution UTC timestamp in the form OCPP and ISO-8601 use."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
 
 def short(text, limit=240):
     text = text if isinstance(text, str) else repr(text)
@@ -179,6 +203,7 @@ class Config:
         self.id_prefix = values["id_prefix"]
         self.health_path = values["health_path"]
         self.state_path = values["state_path"]
+        self.snapshot_path = values.get("snapshot_path", "/snapshot")
         self.shadow_cpid = values["shadow_cpid"]
 
         scheme, host, port, path = parse_ws_url(values["upstream_url"], "OCPP_UPSTREAM_URL")
@@ -269,6 +294,11 @@ def build_parser():
                    help="HTTP path answered with the session state as JSON, so an "
                         "updater can wait for the end of a transaction instead "
                         "of restarting inside one [OCPP_STATE_PATH]")
+    p.add_argument("--snapshot-path", default=env_default("SNAPSHOT_PATH", "/snapshot"),
+                   help="HTTP path answered with the charger's last status and "
+                        "meter readings, so a device on the same network can "
+                        "read them without internet or Home Assistant "
+                        "[OCPP_SNAPSHOT_PATH]")
     p.add_argument("--debug", action="store_true",
                    default=env_default("DEBUG", "").lower() in ("1", "true", "yes", "on"),
                    help="log at DEBUG and keep the websockets library chatty [OCPP_DEBUG]")
@@ -290,6 +320,7 @@ def config_from_args(argv=None):
                 "id_prefix": args.id_prefix,
                 "health_path": args.health_path,
                 "state_path": args.state_path,
+                "snapshot_path": args.snapshot_path,
                 "shadow_cpid": args.shadow_cpid,
                 "upstream_url": args.upstream_url,
                 "upstream_hosts": args.upstream_hosts,
@@ -399,6 +430,12 @@ class Splitter:
         self.boot_frame = None    # last BootNotification seen from the charge point
         self.snapshot = {}        # action (or action:connector) -> last CALL payload
         self.replay_seq = 0
+        # Local telemetry for /snapshot: the charge point is the only writer,
+        # and every field keeps the last value it sent, not a computed average.
+        self.status = None
+        self.status_updated = None
+        self.meter = {}           # measurand -> {"value": float, "unit": str}
+        self.meter_updated = None
         self.stats = {
             "cp_up": 0,
             "up_cp": 0,
@@ -611,6 +648,7 @@ class Splitter:
                     ):
                         self.policy.observe(action, payload[3])
                         self.remember(action, payload[3])
+                        self.track_telemetry(action, payload[3])
                 except Exception:  # noqa: BLE001
                     pass
             self.stats["cp_up"] += 1
@@ -760,6 +798,45 @@ class Splitter:
             return
         self.snapshot[key] = (action, payload)
 
+    def track_telemetry(self, action, payload):
+        """Keep the last charger status and meter readings for the local snapshot.
+
+        Only values the charge point sent are stored; nothing is derived. OCPP
+        1.6 treats a missing ``measurand`` as the active energy register, so an
+        omitted field means energy here too.
+        """
+        if action == "StatusNotification":
+            status = payload.get("status")
+            if isinstance(status, str) and status:
+                self.status = status
+                self.status_updated = utc_stamp()
+            return
+        if action != "MeterValues":
+            return
+        entries = payload.get("meterValue")
+        if not isinstance(entries, list):
+            return
+        stored = False
+        for entry in entries:
+            samples = entry.get("sampledValue") if isinstance(entry, dict) else None
+            for sample in samples or []:
+                if not isinstance(sample, dict):
+                    continue
+                measurand = sample.get("measurand") or "Energy.Active.Import.Register"
+                if measurand not in METERED_MEASURANDS:
+                    continue
+                try:
+                    value = float(sample["value"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                self.meter[measurand] = {
+                    "value": value,
+                    "unit": str(sample.get("unit") or ""),
+                }
+                stored = True
+        if stored:
+            self.meter_updated = utc_stamp()
+
     async def replay_snapshot(self):
         """Push the current state to a shadow that just (re)connected.
 
@@ -856,6 +933,25 @@ def session_state(splitter):
     }
 
 
+def telemetry_snapshot(splitter):
+    """Session state plus the last charger status and meter readings.
+
+    ``/state`` stays as it is because an updater polls it; this document exists
+    for a device on the same LAN (a Victron GX, for example) that must show the
+    charger while the internet and Home Assistant are unreachable.
+    """
+    snapshot = session_state(splitter)
+    snapshot.update(
+        {
+            "status": splitter.status,
+            "statusUpdatedAt": splitter.status_updated,
+            "meter": splitter.meter,
+            "meterUpdatedAt": splitter.meter_updated,
+        }
+    )
+    return snapshot
+
+
 async def serve(cfg):
     splitter = Splitter(cfg)
 
@@ -867,6 +963,7 @@ async def serve(cfg):
     stats = {"requests": 0, "last_report": time.monotonic()}
     health_path = getattr(cfg, "health_path", "/healthz")
     state_path = getattr(cfg, "state_path", "/state")
+    snapshot_path = getattr(cfg, "snapshot_path", "/snapshot")
 
     def process_request(path, headers):
         route = path.split("?", 1)[0]
@@ -881,6 +978,12 @@ async def serve(cfg):
                 HTTPStatus.OK,
                 [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
                 (json.dumps(session_state(splitter), sort_keys=True) + "\n").encode(),
+            )
+        if route == snapshot_path:
+            return (
+                HTTPStatus.OK,
+                [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+                (json.dumps(telemetry_snapshot(splitter), sort_keys=True) + "\n").encode(),
             )
         stats["requests"] += 1
         LOG.debug(
