@@ -86,6 +86,7 @@ def build_config():
             "cooldown": 60,
             "id_prefix": "h-",
             "health_path": "/healthz",
+            "state_path": "/state",
             "shadow_cpid": "",
             # The URI carries the CSMS host name; the pinned host list decides
             # where the TCP connection actually goes.
@@ -96,18 +97,35 @@ def build_config():
     )
 
 
-def healthz_check():
-    """GET /healthz must answer 200 without touching the OCPP path."""
+def http_get(path):
+    """One plain HTTP request on the OCPP port, answered by process_request."""
     with socket.create_connection(("127.0.0.1", LISTEN_PORT), timeout=5) as conn:
-        conn.sendall(b"GET /healthz HTTP/1.1\r\nHost: proxy\r\nConnection: close\r\n\r\n")
+        request = "GET %s HTTP/1.1\r\nHost: proxy\r\nConnection: close\r\n\r\n" % (path,)
+        conn.sendall(request.encode())
         data = b""
         while True:
             chunk = conn.recv(4096)
             if not chunk:
                 break
             data += chunk
+    return data
+
+
+def healthz_check():
+    """GET /healthz must answer 200 without touching the OCPP path."""
+    data = http_get("/healthz")
     assert data.startswith(b"HTTP/1.1 200"), data[:80]
     assert b"ok" in data, data[-80:]
+
+
+def state_check():
+    """GET /state must report an idle session, which is what an updater waits on."""
+    data = http_get("/state")
+    assert data.startswith(b"HTTP/1.1 200"), data[:80]
+    body = data.split(b"\r\n\r\n", 1)[1]
+    state = json.loads(body)
+    assert state["idle"] is True and state["transactionId"] is None, state
+    assert "chargePoint" in state and "upstream" in state and "shadow" in state, state
 
 
 async def routing_test():
@@ -120,6 +138,7 @@ async def routing_test():
         # The check uses a blocking socket, so keep it out of the event loop
         # that also runs the proxy under test.
         await asyncio.to_thread(healthz_check)
+        await asyncio.to_thread(state_check)
 
         cp = await websockets.connect(
             "ws://127.0.0.1:%d/EXAMPLE-CP-1" % LISTEN_PORT,
@@ -301,6 +320,7 @@ async def config_test():
     assert cfg.shadow_url == "wss://ha.example.com:443/ocpp", cfg.shadow_url
     assert cfg.shadow_enabled is True
     assert cfg.port == 9099 and cfg.policy == "monitor" and cfg.cooldown == 5
+    assert cfg.state_path == "/state", cfg.state_path
 
     # No shadow URL at all: the proxy must run as a plain single-CSMS relay.
     plain = sp.config_from_args(["--upstream-url", "ws://csms.example.com"])

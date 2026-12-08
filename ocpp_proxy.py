@@ -172,6 +172,7 @@ class Config:
         self.cooldown = int(values["cooldown"])
         self.id_prefix = values["id_prefix"]
         self.health_path = values["health_path"]
+        self.state_path = values["state_path"]
         self.shadow_cpid = values["shadow_cpid"]
 
         scheme, host, port, path = parse_ws_url(values["upstream_url"], "OCPP_UPSTREAM_URL")
@@ -258,6 +259,10 @@ def build_parser():
     p.add_argument("--health-path", default=env_default("HEALTH_PATH", "/healthz"),
                    help="HTTP path answered with 200 OK for load balancers and "
                         "probes [OCPP_HEALTH_PATH]")
+    p.add_argument("--state-path", default=env_default("STATE_PATH", "/state"),
+                   help="HTTP path answered with the session state as JSON, so an "
+                        "updater can wait for the end of a transaction instead "
+                        "of restarting inside one [OCPP_STATE_PATH]")
     p.add_argument("--debug", action="store_true",
                    default=env_default("DEBUG", "").lower() in ("1", "true", "yes", "on"),
                    help="log at DEBUG and keep the websockets library chatty [OCPP_DEBUG]")
@@ -278,6 +283,7 @@ def config_from_args(argv=None):
                 "cooldown": args.cooldown,
                 "id_prefix": args.id_prefix,
                 "health_path": args.health_path,
+                "state_path": args.state_path,
                 "shadow_cpid": args.shadow_cpid,
                 "upstream_url": args.upstream_url,
                 "upstream_hosts": args.upstream_hosts,
@@ -801,13 +807,32 @@ async def serve(cfg):
     # chatty log is what makes a flood look like our own hammering.
     stats = {"requests": 0, "last_report": time.monotonic()}
     health_path = getattr(cfg, "health_path", "/healthz")
+    state_path = getattr(cfg, "state_path", "/state")
+
+    def session_state():
+        """What a restart would interrupt; the policy tracks it already."""
+        transaction = splitter.policy.tx_active
+        return {
+            "idle": transaction is None,
+            "transactionId": transaction,
+            "chargePoint": splitter.cp is not None,
+            "upstream": splitter.upstream is not None,
+            "shadow": splitter.shadow is not None,
+        }
 
     def process_request(path, headers):
-        if path.split("?", 1)[0] == health_path:
+        route = path.split("?", 1)[0]
+        if route == health_path:
             return (
                 HTTPStatus.OK,
                 [("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")],
                 b"ok\n",
+            )
+        if route == state_path:
+            return (
+                HTTPStatus.OK,
+                [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+                (json.dumps(session_state(), sort_keys=True) + "\n").encode(),
             )
         stats["requests"] += 1
         LOG.debug(

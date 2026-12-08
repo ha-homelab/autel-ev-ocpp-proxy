@@ -10,6 +10,12 @@
 # No registry credentials are involved: there is nothing to rotate, and the job
 # behaves the same whether the package is public or private.
 #
+# A new tag is only patched in while the charge point is idle: replacing the pod
+# mid-session costs up to a minute of MeterValues, because the charge point
+# redials on its own timer. STATE_URL points at the proxy's /state endpoint. An
+# unreachable endpoint falls back to patching at once, so a wrong URL cannot
+# stall updates; an empty one turns the check off.
+#
 # The defaults match k8s/deployment.yaml. If your namespace, Deployment,
 # container or image differ, set TARGET_NAMESPACE, TARGET_DEPLOYMENT,
 # TARGET_CONTAINER and IMAGE_REPO on the CronJob; the script reads them from the
@@ -67,6 +73,7 @@ data:
     NAMESPACE = setting("TARGET_NAMESPACE", "ocpp-proxy")
     DEPLOYMENT = setting("TARGET_DEPLOYMENT", "ocpp-proxy")
     CONTAINER = setting("TARGET_CONTAINER", "ocpp-proxy")
+    STATE_URL = setting("STATE_URL", "")
     SA = "/var/run/secrets/kubernetes.io/serviceaccount"
 
     RUNS = (
@@ -100,6 +107,34 @@ data:
         return runs[0]["head_sha"]
 
 
+    def active_transaction():
+        """The transaction the charge point runs, or None to move the tag now.
+
+        None also means "cannot tell": an image old enough to predate /state, a
+        pod that is not listening yet, a network hiccup. Patching then is the
+        previous behaviour, which keeps a broken STATE_URL from stalling every
+        update. A transaction found running defers the patch to the next run.
+        """
+        if not STATE_URL:
+            return None
+        try:
+            status, body = http(STATE_URL)
+        except Exception as error:  # noqa: BLE001 - a failed check must not fail the run
+            print("state unavailable (%r); rolling anyway" % (error,))
+            return None
+        if status != 200:
+            print("state unavailable (HTTP %s); rolling anyway" % status)
+            return None
+        try:
+            state = json.loads(body)
+        except ValueError:
+            print("state unreadable; rolling anyway")
+            return None
+        if state.get("idle") is False:
+            return state.get("transactionId") or "unknown"
+        return None
+
+
     def main():
         wanted = "sha-" + last_published_commit()
         image = "%s:%s" % (IMAGE_REPO, wanted)
@@ -121,6 +156,14 @@ data:
             raise SystemExit("deployment has no container named %s" % CONTAINER)
         if current == image:
             print("already at %s" % wanted)
+            return
+
+        running = active_transaction()
+        if running is not None:
+            print(
+                "transaction %s is running; leaving %s for the next run"
+                % (running, wanted)
+            )
             return
 
         headers["Content-Type"] = "application/strategic-merge-patch+json"
@@ -182,6 +225,10 @@ spec:
                   value: ocpp-proxy
                 - name: TARGET_CONTAINER
                   value: ocpp-proxy
+                # The Service in front of the Deployment; /state is answered by
+                # the same listener as /healthz. Empty disables the idle check.
+                - name: STATE_URL
+                  value: http://ocpp-proxy.ocpp-proxy.svc:8080/state
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true

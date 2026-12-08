@@ -107,6 +107,27 @@ publish run for `731a5e7` finished only at `05:50:31`. A merge therefore reaches
 the cluster within one schedule interval, and its ~60 s of `MeterValues` is
 paid then, not at merge time.
 
+A run that finds a transaction running leaves the Deployment alone. It reads
+`STATE_URL` from the CronJob - `http://ocpp-proxy.ocpp-proxy.svc:8080/state` in
+`k8s/image-follow.yaml` - which the proxy answers with
+`{"chargePoint": true, "idle": false, "transactionId": 4108, ...}` from the
+listener that also answers `/healthz`, and prints
+
+```
+transaction 4108 is running; leaving sha-<new> for the next run
+```
+
+The next run, ten minutes later or whenever the session ends, moves the tag, so
+the ~60 s gap falls between sessions instead of into one. Two things are
+deliberate: an unreachable or unreadable endpoint is not an error - the run
+prints `state unavailable ...; rolling anyway` and behaves as before, so a wrong
+`STATE_URL` cannot freeze updates and an image older than `/state` still gets
+replaced - and an empty `STATE_URL` turns the check off. The state is the
+policy's own view of `StartTransaction`, `StopTransaction`, `MeterValues` and an
+`Available` connector, so a process that has just started reports idle until the
+charge point's next `MeterValues`; that only matters for a second rollout within
+half a minute of the first.
+
 Why it works this way:
 
 - GitHub, not the registry, is the source of truth: the commit behind the last
@@ -125,11 +146,13 @@ Why it works this way:
 - A merge that changes only `docs/`, Markdown, `LICENSE` or `.github/` builds no
   image (`publish.yml` ignores those paths), so there is nothing to roll and the
   job keeps reporting `already at`.
-- `TARGET_NAMESPACE`, `TARGET_DEPLOYMENT`, `TARGET_CONTAINER` and `IMAGE_REPO`
-  are read from the environment; the defaults match `k8s/deployment.yaml`.
+- `TARGET_NAMESPACE`, `TARGET_DEPLOYMENT`, `TARGET_CONTAINER`, `IMAGE_REPO` and
+  `STATE_URL` are read from the environment; the defaults match
+  `k8s/deployment.yaml`. The idle check is one HTTP GET, so it needs no extra
+  RBAC: the job still only has `get` and `patch` on `Deployments`.
 
-Each bump it makes costs the ~60 s of `MeterValues` described above, because
-changing the tag replaces the pod. Roll back by setting the previous
+Each bump replaces the pod, which is what costs the ~60 s of `MeterValues`
+described above - hence the wait for an idle session. Roll back by setting the previous
 `sha-<commit>` tag by hand (`kubectl -n ocpp-proxy set image ...`); the next job
 run moves it forward again, so stop the CronJob
 (`kubectl -n ocpp-proxy patch cronjob image-follow -p '{"spec":{"suspend":true}}'`)
