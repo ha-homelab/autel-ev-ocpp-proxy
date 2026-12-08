@@ -93,6 +93,12 @@ HOP_BY_HOP = {
 
 ENV_PREFIX = "OCPP_"
 
+# Frames held for a shadow that is down. The mirror is a copy of the charge
+# point's traffic, so the queue is bounded: past this limit a frame is dropped,
+# counted and logged instead of letting the buffer grow with every MeterValues
+# of a long session.
+SHADOW_BUFFER_LIMIT = 200
+
 
 def short(text, limit=240):
     text = text if isinstance(text, str) else repr(text)
@@ -389,10 +395,17 @@ class Splitter:
         self.shadow_task = None
         self.shadow_ready = asyncio.Event()
         self.shadow_buffer = []   # frames held while the shadow is (re)connecting
+        self.shadow_flush_mark = 0  # shadow_dropped value at the last flush
         self.boot_frame = None    # last BootNotification seen from the charge point
         self.snapshot = {}        # action (or action:connector) -> last CALL payload
         self.replay_seq = 0
-        self.stats = {"cp_up": 0, "up_cp": 0, "cp_shadow": 0, "shadow_cp": 0}
+        self.stats = {
+            "cp_up": 0,
+            "up_cp": 0,
+            "cp_shadow": 0,
+            "shadow_cp": 0,
+            "shadow_dropped": 0,
+        }
 
     @property
     def shadow_enabled(self):
@@ -662,6 +675,26 @@ class Splitter:
 
     # --------------------------------------------------------------- helpers
 
+    def hold_for_shadow(self, frame, action):
+        """Queue a frame for the shadow, or count and log it when the queue is full.
+
+        The mirror must never grow without bound while Home Assistant is away, and
+        it must never lose a frame silently either: past the limit the frame is
+        dropped, counted in ``stats["shadow_dropped"]`` and reported in the log and
+        on ``/state``.
+        """
+        if len(self.shadow_buffer) < SHADOW_BUFFER_LIMIT:
+            self.shadow_buffer.append(frame)
+            LOG.info("shadow unavailable, buffered %s", action)
+            return
+        self.stats["shadow_dropped"] += 1
+        LOG.warning(
+            "shadow buffer full (%d frames); dropped %s, %d dropped in total",
+            SHADOW_BUFFER_LIMIT,
+            action,
+            self.stats["shadow_dropped"],
+        )
+
     async def mirror_to_shadow(self, raw, mid):
         if not self.shadow_enabled:
             return
@@ -670,24 +703,19 @@ class Splitter:
         payload[1] = new_id
         self.cp_to_shadow[new_id] = mid
         frame = json.dumps(payload)
+        action = payload[2] if len(payload) > 2 else "?"
         if self.shadow is None or self.shadow.closed:
-            if len(self.shadow_buffer) < 200:
-                self.shadow_buffer.append(frame)
-            LOG.info("shadow unavailable, buffered %s", payload[2] if len(payload) > 2 else "?")
+            self.hold_for_shadow(frame, action)
             return
-        if payload[2] == "BootNotification":
+        if action == "BootNotification":
             self.boot_frame = frame
         self.stats["cp_shadow"] += 1
-        LOG.info(
-            "CP -> shadow mirror %s id=%s",
-            payload[2] if len(payload) > 2 else "?",
-            new_id,
-        )
+        LOG.info("CP -> shadow mirror %s id=%s", action, new_id)
         try:
             await self.shadow.send(frame)
         except Exception as exc:  # noqa: BLE001
-            self.shadow_buffer.append(frame)
             LOG.warning("CP -> shadow send failed: %r", exc)
+            self.hold_for_shadow(frame, action)
 
     async def greet_shadow(self):
         """Replay the charge point's own BootNotification so the shadow initialises."""
@@ -701,13 +729,25 @@ class Splitter:
 
     async def flush_shadow(self):
         held, self.shadow_buffer = self.shadow_buffer, []
-        for frame in held:
+        dropped = self.stats["shadow_dropped"] - self.shadow_flush_mark
+        self.shadow_flush_mark = self.stats["shadow_dropped"]
+        if dropped:
+            LOG.warning(
+                "shadow was away long enough to drop %d frames; delivering %d buffered frames",
+                dropped,
+                len(held),
+            )
+        for index, frame in enumerate(held):
             try:
                 await self.shadow.send(frame)
                 self.stats["cp_shadow"] += 1
                 LOG.info("CP -> shadow buffered frame flushed")
             except Exception as exc:  # noqa: BLE001
-                LOG.warning("shadow flush failed: %r", exc)
+                unsent = len(held) - index
+                self.stats["shadow_dropped"] += unsent
+                LOG.warning(
+                    "shadow flush failed: %r; %d buffered frames dropped", exc, unsent
+                )
                 return
 
     def remember(self, action, payload):
@@ -797,6 +837,25 @@ def listen_socket(port, host="0.0.0.0"):
     return sock
 
 
+def session_state(splitter):
+    """What a restart would interrupt; the policy tracks it already.
+
+    ``shadowDropped`` and ``shadowBuffered`` expose the mirror queue from
+    outside the log: frames lost while the observer was away, and frames still
+    waiting to be delivered.
+    """
+    transaction = splitter.policy.tx_active
+    return {
+        "idle": transaction is None,
+        "transactionId": transaction,
+        "chargePoint": splitter.cp is not None,
+        "upstream": splitter.upstream is not None,
+        "shadow": splitter.shadow is not None,
+        "shadowDropped": splitter.stats["shadow_dropped"],
+        "shadowBuffered": len(splitter.shadow_buffer),
+    }
+
+
 async def serve(cfg):
     splitter = Splitter(cfg)
 
@@ -808,17 +867,6 @@ async def serve(cfg):
     stats = {"requests": 0, "last_report": time.monotonic()}
     health_path = getattr(cfg, "health_path", "/healthz")
     state_path = getattr(cfg, "state_path", "/state")
-
-    def session_state():
-        """What a restart would interrupt; the policy tracks it already."""
-        transaction = splitter.policy.tx_active
-        return {
-            "idle": transaction is None,
-            "transactionId": transaction,
-            "chargePoint": splitter.cp is not None,
-            "upstream": splitter.upstream is not None,
-            "shadow": splitter.shadow is not None,
-        }
 
     def process_request(path, headers):
         route = path.split("?", 1)[0]
@@ -832,7 +880,7 @@ async def serve(cfg):
             return (
                 HTTPStatus.OK,
                 [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
-                (json.dumps(session_state(), sort_keys=True) + "\n").encode(),
+                (json.dumps(session_state(splitter), sort_keys=True) + "\n").encode(),
             )
         stats["requests"] += 1
         LOG.debug(

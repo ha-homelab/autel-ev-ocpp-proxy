@@ -2,6 +2,10 @@
 
 ## 1.1.0 - Unreleased
 
+- The shadow queue is bounded at `SHADOW_BUFFER_LIMIT` frames and no longer drops
+  silently: every frame it cannot hold is counted and logged, the next flush
+  reports how many were lost, and `/state` carries `shadowDropped` and
+  `shadowBuffered`. A flush that fails part-way counts its unsent frames too.
 - Add `scripts/use-k8s-source-configmap.sh`: it renders the code ConfigMap from
   this repository's `ocpp_proxy.py`, so a Deployment can run the reviewed source
   without a published image and the pod cannot drift from the repository.
